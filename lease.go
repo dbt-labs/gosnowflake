@@ -59,6 +59,9 @@ func (e *LeaseError) Error() string {
 // Ensure the lease will be valid for at least the given TTL. Users should
 // call this periodically to keep the lease alive (e.g. every TTL/2 interval).
 func (lease *Lease) Renew(ttl time.Duration) error {
+	if lease.handler == nil {
+		return nil
+	}
 	newExpiry, err := lease.handler.renew(&lease.id, ttl, lease.expiry)
 	if err == nil {
 		lease.expiry = newExpiry
@@ -75,6 +78,9 @@ func (lease *Lease) Renew(ttl time.Duration) error {
 // can happen when the process is not ensuring continuous renewal of the lease
 // or using TTLs that are too short.
 func (lease *Lease) Release() error {
+	if lease.handler == nil {
+		return nil
+	}
 	expiry := lease.expiry
 	lease.expiry = time.Time{}
 	return lease.handler.release(&lease.id, expiry)
