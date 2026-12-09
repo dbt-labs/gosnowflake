@@ -271,8 +271,6 @@
       "TestUUID/Arrow",
       "TestUUID/JSON",
       "TestUnitAuthenticateWithConfigMFA",
-      "TestUnitAuthenticateWithExternalBrowserParallel",
-      "TestUnitAuthenticateWithExternalBrowserParallel/no_ID_token_cached",
       "TestUnitDownloadWithInvalidLocalPath",
       "TestUnitGetLocalFilePathFromCommand",
       "TestUnitHandleMultiExec",
