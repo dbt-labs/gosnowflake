@@ -786,7 +786,10 @@ func TestMfaParallelLogin(t *testing.T) {
 			connector := NewConnector(SnowflakeDriver{}, *cfg)
 			db := sql.OpenDB(connector)
 			defer db.Close()
-			credentialsStorage.deleteCredential(nil, tokenSpec)
+			lease, err := credentialsStorage.acquireLease()
+			assertNilF(t, err)
+			credentialsStorage.deleteCredential(lease, tokenSpec)
+			assertNilF(t, lease.Release())
 			errs := initPoolWithSizeAndReturnErrors(db, 20)
 			if singleAuthenticationPrompt == ConfigBoolTrue {
 				assertEqualE(t, len(errs), 0)
@@ -804,7 +807,10 @@ func TestMfaParallelLogin(t *testing.T) {
 			cfg.Authenticator = AuthTypeUsernamePasswordMFA
 			cfg.SingleAuthenticationPrompt = singleAuthenticationPrompt
 			cfg.ClientRequestMfaToken = ConfigBoolTrue
-			credentialsStorage.deleteCredential(nil, tokenSpec)
+			lease, err := credentialsStorage.acquireLease()
+			assertNilF(t, err)
+			credentialsStorage.deleteCredential(lease, tokenSpec)
+			assertNilF(t, lease.Release())
 			connector := NewConnector(SnowflakeDriver{}, *cfg)
 			db := sql.OpenDB(connector)
 			defer db.Close()
@@ -865,11 +871,17 @@ func TestUnitAuthenticateWithExternalBrowserParallel(t *testing.T) {
 		cfg.Authenticator = AuthTypeExternalBrowser
 		cfg.ClientStoreTemporaryCredential = ConfigBoolTrue
 		connector := NewConnector(SnowflakeDriver{}, *cfg)
-		credentialsStorage.deleteCredential(nil, newIDTokenSpec(cfg.Host, cfg.User))
+		lease, err := credentialsStorage.acquireLease()
+		assertNilF(t, err)
+		credentialsStorage.deleteCredential(lease, newIDTokenSpec(cfg.Host, cfg.User))
+		assertNilF(t, lease.Release())
 		db := sql.OpenDB(connector)
 		defer db.Close()
 		runSmokeQuery(t, db)
-		cred, _ := credentialsStorage.getCredential(nil, newIDTokenSpec(cfg.Host, cfg.User))
+		lease, err = credentialsStorage.acquireLease()
+		assertNilF(t, err)
+		defer lease.Release()
+		cred, _ := credentialsStorage.getCredential(lease, newIDTokenSpec(cfg.Host, cfg.User))
 		assertEqualE(t, cred, "test-id-token")
 	})
 
@@ -881,7 +893,10 @@ func TestUnitAuthenticateWithExternalBrowserParallel(t *testing.T) {
 		cfg.Authenticator = AuthTypeExternalBrowser
 		cfg.ClientStoreTemporaryCredential = ConfigBoolTrue
 		connector := NewConnector(SnowflakeDriver{}, *cfg)
-		credentialsStorage.setCredential(nil, newIDTokenSpec(cfg.Host, cfg.User), "test-id-token")
+		lease, err := credentialsStorage.acquireLease()
+		assertNilF(t, err)
+		credentialsStorage.setCredential(lease, newIDTokenSpec(cfg.Host, cfg.User), "test-id-token")
+		assertNilF(t, lease.Release())
 		db := sql.OpenDB(connector)
 		defer db.Close()
 		runSmokeQuery(t, db)
@@ -900,7 +915,10 @@ func TestUnitAuthenticateWithExternalBrowserParallel(t *testing.T) {
 		cfg.Authenticator = AuthTypeExternalBrowser
 		cfg.ClientStoreTemporaryCredential = ConfigBoolTrue
 		connector := NewConnector(SnowflakeDriver{}, *cfg)
-		credentialsStorage.deleteCredential(nil, newIDTokenSpec(cfg.Host, cfg.User))
+		lease, err := credentialsStorage.acquireLease()
+		assertNilF(t, err)
+		credentialsStorage.deleteCredential(lease, newIDTokenSpec(cfg.Host, cfg.User))
+		assertNilF(t, lease.Release())
 		db := sql.OpenDB(connector)
 		defer db.Close()
 		conn1, err := db.Conn(context.Background())
@@ -926,7 +944,10 @@ func TestUnitAuthenticateWithExternalBrowserParallel(t *testing.T) {
 		cfg.Authenticator = AuthTypeExternalBrowser
 		cfg.ClientStoreTemporaryCredential = ConfigBoolTrue
 		connector := NewConnector(SnowflakeDriver{}, *cfg)
-		credentialsStorage.deleteCredential(nil, newIDTokenSpec(cfg.Host, cfg.User))
+		lease, err := credentialsStorage.acquireLease()
+		assertNilF(t, err)
+		credentialsStorage.deleteCredential(lease, newIDTokenSpec(cfg.Host, cfg.User))
+		assertNilF(t, lease.Release())
 		db := sql.OpenDB(connector)
 		defer db.Close()
 		errs := initPoolWithSizeAndReturnErrors(db, 20)
@@ -946,7 +967,10 @@ func TestUnitAuthenticateWithExternalBrowserParallel(t *testing.T) {
 		cfg.Authenticator = AuthTypeExternalBrowser
 		cfg.ClientStoreTemporaryCredential = ConfigBoolTrue
 		connector := NewConnector(SnowflakeDriver{}, *cfg)
-		credentialsStorage.deleteCredential(nil, newIDTokenSpec(cfg.Host, cfg.User))
+		lease, err := credentialsStorage.acquireLease()
+		assertNilF(t, err)
+		credentialsStorage.deleteCredential(lease, newIDTokenSpec(cfg.Host, cfg.User))
+		assertNilF(t, lease.Release())
 		db := sql.OpenDB(connector)
 		defer db.Close()
 		errs := initPoolWithSizeAndReturnErrors(db, 20)

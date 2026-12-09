@@ -63,6 +63,22 @@ func TestRenewBrokenLease(t *testing.T) {
 	assertEqualF(t, leaseErr.Code, ErrFailedToRenewLease, "expected broken lease error code")
 }
 
+func TestNoopSecureStorageManagerLeases(t *testing.T) {
+	ssm := newNoopSecureStorageManager()
+
+	broken := ssm.brokenLease()
+	assertNotNilF(t, broken)
+	broken.RelaxedReadAllowed = true
+	assertNilE(t, broken.Renew(MinRequestedTTL))
+	assertNilE(t, broken.Release())
+
+	acquired, err := ssm.acquireLease()
+	assertNilF(t, err)
+	assertNotNilF(t, acquired)
+	assertNilE(t, acquired.Renew(MinRequestedTTL))
+	assertNilE(t, acquired.Release())
+}
+
 // Simulate `n` processes acquiring a lease, sleeping for a random duration
 // in [d, m], and releasing the lease.
 func SimulateNProcesses(

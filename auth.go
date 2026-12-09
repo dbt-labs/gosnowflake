@@ -974,7 +974,12 @@ func tryAuthenticateWithConfig(lease *Lease, sc *snowflakeConn) error {
 
 		// Case 2: still failing, but could be an OAuth refreshable error
 		case errors.As(err, &se) && slices.Contains(refreshOAuthTokenErrorCodes, strconv.Itoa(se.Number)):
-			credentialsStorage.deleteCredential(lease, newOAuthAccessTokenSpec(sc.cfg.OauthTokenRequestURL, sc.cfg.User))
+			err = credentialsStorage.deleteCredential(lease, newOAuthAccessTokenSpec(sc.cfg.OauthTokenRequestURL, sc.cfg.User))
+			// In relaxed read mode, propagate the deletion error (ErrFailedToRenewLease)
+			// so the outer loop acquires an exclusive lease and retries.
+			if err != nil && lease.RelaxedReadAllowed {
+				return err
+			}
 
 			if sc.cfg.Authenticator == AuthTypeOAuthAuthorizationCode {
 				doRefreshTokenWithLease(sc, lease)
