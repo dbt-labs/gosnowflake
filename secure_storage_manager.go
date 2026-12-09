@@ -670,11 +670,17 @@ type noopSecureStorageManager struct {
 }
 
 func (ssm *noopSecureStorageManager) brokenLease() *Lease {
-	return nil // no-op implementation for secure storage manager
+	return &Lease{
+		id:      "noop-lease",
+		handler: nil,
+	}
 }
 
 func (ssm *noopSecureStorageManager) acquireLease() (*Lease, error) {
-	return nil, nil // no-op implementation for secure storage manager
+	return &Lease{
+		id:      "noop-lease",
+		handler: nil,
+	}, nil
 }
 
 func newNoopSecureStorageManager() *noopSecureStorageManager {

@@ -100,6 +100,14 @@ func (oauthClient *oauthClient) authenticateByOAuthAuthorizationCode(lease *Leas
 		if refreshToken, _ := credentialsStorage.getCredential(lease, oauthClient.refreshTokenSpec()); refreshToken != "" {
 			return "", &SnowflakeError{Number: ErrMissingAccessATokenButRefreshTokenPresent}
 		}
+		// Never run the OAuth authorization code flow based on a relaxed read of the credentials cache;
+		// return ErrFailedToRenewLease so the outer loop acquires an exclusive lease and retries.
+		if lease.RelaxedReadAllowed {
+			return "", &LeaseError{
+				Code:       ErrFailedToRenewLease,
+				InnerError: errors.New("cannot run OAuth authorization code flow under a relaxed lease"),
+			}
+		}
 	}
 	logger.Debugf("Access token not present in cache, running full auth code flow")
 
@@ -359,6 +367,14 @@ func (oauthClient *oauthClient) authenticateByOAuthClientCredentials(lease *Leas
 				return "", fmt.Errorf("error retrieving access token from cache: %w", err)
 			}
 			return accessToken, nil
+		}
+		// Never run the OAuth client credentials flow based on a relaxed read of the credentials cache;
+		// return ErrFailedToRenewLease so the outer loop acquires an exclusive lease and retries.
+		if lease.RelaxedReadAllowed {
+			return "", &LeaseError{
+				Code:       ErrFailedToRenewLease,
+				InnerError: errors.New("cannot run OAuth client credentials flow under a relaxed lease"),
+			}
 		}
 	}
 	oauth2Cfg, err := oauthClient.buildClientCredentialsConfig()

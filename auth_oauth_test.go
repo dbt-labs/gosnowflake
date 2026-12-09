@@ -6,7 +6,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -317,9 +321,6 @@ func TestAuthorizationCodeFlow(t *testing.T) {
 	roundTripper := newCountingRoundTripper(createTestNoRevocationTransport())
 
 	t.Run("successful flow", func(t *testing.T) {
-		lease, err := credentialsStorage.acquireLease()
-		assertNilF(t, err)
-		defer lease.Release()
 		wiremock.registerMappings(t,
 			newWiremockMapping("auth/oauth2/authorization_code/successful_flow.json"),
 			newWiremockMapping("auth/oauth2/login_request.json"),
@@ -331,8 +332,13 @@ func TestAuthorizationCodeFlow(t *testing.T) {
 		cfg.Transporter = roundTripper
 		oauthAccessTokenSpec := newOAuthAccessTokenSpec(cfg.OauthTokenRequestURL, cfg.User)
 		oauthRefreshTokenSpec := newOAuthRefreshTokenSpec(cfg.OauthTokenRequestURL, cfg.User)
+		// Release the lease before connecting: the connector needs to acquire its own to
+		// cache the token and would otherwise wait for this one to expire.
+		lease, err := credentialsStorage.acquireLease()
+		assertNilF(t, err)
 		credentialsStorage.deleteCredential(lease, oauthAccessTokenSpec)
 		credentialsStorage.deleteCredential(lease, oauthRefreshTokenSpec)
+		assertNilF(t, lease.Release())
 		connector := NewConnector(SnowflakeDriver{}, *cfg)
 		db := sql.OpenDB(connector)
 		runSmokeQuery(t, db)
@@ -365,8 +371,11 @@ func TestAuthorizationCodeFlow(t *testing.T) {
 				cfg.SingleAuthenticationPrompt = singleAuthenticationPrompt
 				oauthAccessTokenSpec := newOAuthAccessTokenSpec(cfg.OauthTokenRequestURL, cfg.User)
 				oauthRefreshTokenSpec := newOAuthRefreshTokenSpec(cfg.OauthTokenRequestURL, cfg.User)
-				credentialsStorage.deleteCredential(nil, oauthAccessTokenSpec)
-				credentialsStorage.deleteCredential(nil, oauthRefreshTokenSpec)
+				lease, err := credentialsStorage.acquireLease()
+				assertNilF(t, err)
+				credentialsStorage.deleteCredential(lease, oauthAccessTokenSpec)
+				credentialsStorage.deleteCredential(lease, oauthRefreshTokenSpec)
+				assertNilF(t, lease.Release())
 				connector := NewConnector(SnowflakeDriver{}, *cfg)
 				db := sql.OpenDB(connector)
 				initPoolWithSize(t, db, 20)
@@ -393,8 +402,11 @@ func TestAuthorizationCodeFlow(t *testing.T) {
 		cfg.EnableSingleUseRefreshTokens = true
 		oauthAccessTokenSpec := newOAuthAccessTokenSpec(cfg.OauthTokenRequestURL, cfg.User)
 		oauthRefreshTokenSpec := newOAuthRefreshTokenSpec(cfg.OauthTokenRequestURL, cfg.User)
-		credentialsStorage.deleteCredential(nil, oauthAccessTokenSpec)
-		credentialsStorage.deleteCredential(nil, oauthRefreshTokenSpec)
+		lease, err := credentialsStorage.acquireLease()
+		assertNilF(t, err)
+		credentialsStorage.deleteCredential(lease, oauthAccessTokenSpec)
+		credentialsStorage.deleteCredential(lease, oauthRefreshTokenSpec)
+		assertNilF(t, lease.Release())
 		connector := NewConnector(SnowflakeDriver{}, *cfg)
 		db := sql.OpenDB(connector)
 		runSmokeQuery(t, db)
@@ -913,6 +925,169 @@ func (provider *nonInteractiveAuthorizationCodeProvider) createState() string {
 
 func (provider *nonInteractiveAuthorizationCodeProvider) createCodeVerifier() string {
 	return "testCodeVerifier"
+}
+
+func TestUnitOAuthDoubleCheckedLease(t *testing.T) {
+	skipOnWindows(t, "file system permission is different")
+
+	withTempFileStorage := func(t *testing.T) *fileBasedSecureStorageManager {
+		t.Helper()
+		credCacheDir, err := os.MkdirTemp("", "")
+		assertNilF(t, err)
+		t.Cleanup(func() { os.RemoveAll(credCacheDir) })
+		override := overrideEnv(credCacheDirEnv, credCacheDir)
+		t.Cleanup(override.rollback)
+		ssm, err := newFileBasedSecureStorageManager()
+		assertNilF(t, err)
+		origStorage := credentialsStorage
+		credentialsStorage = ssm
+		t.Cleanup(func() { credentialsStorage = origStorage })
+		return ssm
+	}
+
+	t.Run("authorization code cache miss aborts relaxed lease before running flow", func(t *testing.T) {
+		ssm := withTempFileStorage(t)
+		providerCalled := false
+		cfg := &Config{
+			User:                           "oauthUser",
+			OauthClientID:                  "clientId",
+			OauthClientSecret:              "clientSecret",
+			OauthAuthorizationURL:          "http://127.0.0.1/authorize",
+			OauthTokenRequestURL:           "http://127.0.0.1/token",
+			OauthRedirectURI:               "http://127.0.0.1:1234/callback",
+			ClientStoreTemporaryCredential: ConfigBoolTrue,
+			ExternalBrowserTimeout:         time.Second,
+		}
+		client := &oauthClient{
+			ctx:    context.Background(),
+			cfg:    cfg,
+			client: http.DefaultClient,
+			authorizationCodeProviderFactory: func() authorizationCodeProvider {
+				providerCalled = true
+				return &nonInteractiveAuthorizationCodeProvider{t: t}
+			},
+		}
+
+		lease := ssm.brokenLease()
+		lease.RelaxedReadAllowed = true
+		_, err := client.authenticateByOAuthAuthorizationCode(lease)
+		assertNotNilF(t, err)
+		var leaseErr *LeaseError
+		assertTrueF(t, errors.As(err, &leaseErr), "expected LeaseError")
+		assertEqualE(t, leaseErr.Code, ErrFailedToRenewLease)
+		assertFalseE(t, providerCalled, "OAuth flow must not start under a relaxed lease")
+	})
+
+	t.Run("client credentials retries with acquired lease and caches token", func(t *testing.T) {
+		ssm := withTempFileStorage(t)
+		var tokenCalls atomic.Int32
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tokenCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"cc-access-token","token_type":"Bearer"}`))
+		}))
+		defer tokenSrv.Close()
+
+		newConn := func() *snowflakeConn {
+			sc := getDefaultSnowflakeConn()
+			sc.ctx = context.Background()
+			sc.cfg.User = "ccUser"
+			sc.cfg.Authenticator = AuthTypeOAuthClientCredentials
+			sc.cfg.OauthClientID = "clientId"
+			sc.cfg.OauthClientSecret = "clientSecret"
+			sc.cfg.OauthTokenRequestURL = tokenSrv.URL
+			sc.cfg.ClientStoreTemporaryCredential = ConfigBoolTrue
+			sc.rest = &snowflakeRestful{
+				Protocol:      "https",
+				Host:          "abc.com",
+				Port:          443,
+				TokenAccessor: getSimpleTokenAccessor(),
+				FuncPostAuth: func(_ context.Context, _ *snowflakeRestful, _ *http.Client, _ *url.Values, _ map[string]string, bodyCreator bodyCreatorType, _ time.Duration) (*authResponse, error) {
+					if _, err := bodyCreator(); err != nil {
+						return nil, err
+					}
+					return &authResponse{
+						Success: true,
+						Data:    authResponseMain{Token: "sess-tok", MasterToken: "master-tok", SessionID: 1},
+					}, nil
+				},
+			}
+			return sc
+		}
+
+		// First auth: relaxed attempt fails with ErrFailedToRenewLease before hitting tokenSrv,
+		// then authenticateWithConfig acquires a lease, fetches token once, and caches it.
+		assertNilF(t, authenticateWithConfig(newConn()))
+		assertEqualE(t, tokenCalls.Load(), int32(1))
+
+		lease, err := ssm.acquireLease()
+		assertNilF(t, err)
+		cached, err := ssm.getCredential(lease, newOAuthAccessTokenSpec(tokenSrv.URL, "ccUser"))
+		assertNilF(t, err)
+		assertEqualE(t, cached, "cc-access-token")
+		assertNilF(t, lease.Release())
+
+		// Second auth: hits cache under relaxed lease with no additional token requests.
+		assertNilF(t, authenticateWithConfig(newConn()))
+		assertEqualE(t, tokenCalls.Load(), int32(1))
+	})
+
+	t.Run("refresh token flow retries with acquired lease and caches new access token", func(t *testing.T) {
+		ssm := withTempFileStorage(t)
+		var refreshCalls atomic.Int32
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			refreshCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"refreshed-access-token","refresh_token":"rotated-refresh-token"}`))
+		}))
+		defer tokenSrv.Close()
+
+		// Seed cache with refresh token only (no access token).
+		lease, err := ssm.acquireLease()
+		assertNilF(t, err)
+		assertNilF(t, ssm.setCredential(lease, newOAuthRefreshTokenSpec(tokenSrv.URL, "refreshUser"), "initial-refresh-token"))
+		assertNilF(t, lease.Release())
+
+		sc := getDefaultSnowflakeConn()
+		sc.ctx = context.Background()
+		sc.cfg.User = "refreshUser"
+		sc.cfg.Authenticator = AuthTypeOAuthAuthorizationCode
+		sc.cfg.OauthClientID = "clientId"
+		sc.cfg.OauthClientSecret = "clientSecret"
+		sc.cfg.OauthTokenRequestURL = tokenSrv.URL
+		sc.cfg.ClientStoreTemporaryCredential = ConfigBoolTrue
+		sc.rest = &snowflakeRestful{
+			Protocol:      "https",
+			Host:          "abc.com",
+			Port:          443,
+			TokenAccessor: getSimpleTokenAccessor(),
+			FuncPostAuth: func(_ context.Context, _ *snowflakeRestful, _ *http.Client, _ *url.Values, _ map[string]string, bodyCreator bodyCreatorType, _ time.Duration) (*authResponse, error) {
+				if _, err := bodyCreator(); err != nil {
+					return nil, err
+				}
+				return &authResponse{
+					Success: true,
+					Data:    authResponseMain{Token: "sess-tok", MasterToken: "master-tok", SessionID: 1},
+				}, nil
+			},
+		}
+
+		// Relaxed attempt hits ErrMissingAccessATokenButRefreshTokenPresent -> Case 2 deleteCredential
+		// returns ErrFailedToRenewLease before refreshing -> outer loop acquires lease, refreshes once,
+		// and caches both the new access token and rotated refresh token.
+		assertNilF(t, authenticateWithConfig(sc))
+		assertEqualE(t, refreshCalls.Load(), int32(1))
+
+		lease, err = ssm.acquireLease()
+		assertNilF(t, err)
+		defer lease.Release()
+		accessTok, err := ssm.getCredential(lease, newOAuthAccessTokenSpec(tokenSrv.URL, "refreshUser"))
+		assertNilF(t, err)
+		assertEqualE(t, accessTok, "refreshed-access-token")
+		refreshTok, err := ssm.getCredential(lease, newOAuthRefreshTokenSpec(tokenSrv.URL, "refreshUser"))
+		assertNilF(t, err)
+		assertEqualE(t, refreshTok, "rotated-refresh-token")
+	})
 }
 
 func (provider *nonInteractiveAuthorizationCodeProvider) assertResponseBodyContains(str string) {
