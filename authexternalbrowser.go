@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -319,7 +320,7 @@ func doAuthenticateByExternalBrowser(
 	}
 
 	// Otherwise, automatic path: wait for listener callback
-	token, readErr := waitForSamlResponse(ctx, lease, l, application)
+	token, readErr := waitForSamlResponse(ctx, lease, l, sr.getURL(), application)
 	if readErr != nil {
 		return authenticateByExternalBrowserResult{nil, nil, readErr}
 	}
@@ -332,12 +333,12 @@ func doAuthenticateByExternalBrowser(
 	return authenticateByExternalBrowserResult{[]byte(unescaped), []byte(proofKey), nil}
 }
 
-func waitForSamlResponse(ctx context.Context, lease *Lease, l net.Listener, application string) (string, error) {
+func waitForSamlResponse(ctx context.Context, lease *Lease, l net.Listener, accountURL *url.URL, application string) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result := make(chan externalBrowserCallbackResult, 1)
 	go func() {
-		token, err := receiveExternalBrowserCallback(ctx, l, application)
+		token, err := receiveExternalBrowserCallback(ctx, l, accountURL, application)
 		result <- externalBrowserCallbackResult{token: token, err: err}
 	}()
 
@@ -359,7 +360,102 @@ type externalBrowserCallbackResult struct {
 	err   error
 }
 
-func writeExternalBrowserResponse(w http.ResponseWriter, statusCode int, body string) error {
+func getTokenFromPostRequest(request *http.Request) (string, error) {
+	if request.Body == nil {
+		return "", nil
+	}
+	body, err := io.ReadAll(request.Body)
+	if closeErr := request.Body.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", err
+	}
+	if token := tokenFromJSONCallbackBody(body); token != "" {
+		return token, nil
+	}
+	return tokenFromFormCallbackBody(string(body)), nil
+}
+
+func tokenFromJSONCallbackBody(body []byte) string {
+	var payload struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	return payload.Token
+}
+
+func tokenFromFormCallbackBody(body string) string {
+	for pair := range strings.SplitSeq(body, "&") {
+		key, value, found := strings.Cut(pair, "=")
+		if found && key == "token" {
+			decoded, err := url.QueryUnescape(value)
+			if err != nil {
+				return ""
+			}
+			return decoded
+		}
+	}
+	return ""
+}
+
+func externalBrowserOriginPathIsEmpty(path string) bool {
+	return path == "" || path == "/"
+}
+
+func externalBrowserOriginMatchesAccount(origin string, accountURL *url.URL) bool {
+	parsedOrigin, err := url.Parse(origin)
+	if err != nil || accountURL == nil ||
+		parsedOrigin.User != nil || !externalBrowserOriginPathIsEmpty(parsedOrigin.Path) ||
+		parsedOrigin.RawQuery != "" || parsedOrigin.Fragment != "" {
+		return false
+	}
+	return strings.EqualFold(parsedOrigin.Scheme, accountURL.Scheme) &&
+		strings.EqualFold(parsedOrigin.Hostname(), accountURL.Hostname()) &&
+		effectiveURLPort(parsedOrigin) == effectiveURLPort(accountURL)
+}
+
+func effectiveURLPort(parsedURL *url.URL) string {
+	if port := parsedURL.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(parsedURL.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func validExternalBrowserPreflight(request *http.Request, accountURL *url.URL) bool {
+	origins := request.Header.Values("Origin")
+	if len(origins) != 1 || !externalBrowserOriginMatchesAccount(origins[0], accountURL) {
+		return false
+	}
+	requestedMethods := request.Header.Values("Access-Control-Request-Method")
+	if len(requestedMethods) != 1 || !strings.EqualFold(requestedMethods[0], http.MethodPost) {
+		return false
+	}
+	requestedHeaderValues := request.Header.Values("Access-Control-Request-Headers")
+	if len(requestedHeaderValues) == 0 {
+		return true
+	}
+	for _, requestedHeaders := range requestedHeaderValues {
+		for header := range strings.SplitSeq(requestedHeaders, ",") {
+			if !strings.EqualFold(strings.TrimSpace(header), httpHeaderContentType) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func writeExternalBrowserResponse(w http.ResponseWriter, statusCode int, headers http.Header, body string) error {
+	maps.Copy(w.Header(), headers)
 	w.Header().Set("Connection", "close")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	if body != "" {
@@ -374,7 +470,7 @@ func writeExternalBrowserResponse(w http.ResponseWriter, statusCode int, body st
 	return http.NewResponseController(w).Flush()
 }
 
-func receiveExternalBrowserCallback(ctx context.Context, listener net.Listener, application string) (string, error) {
+func receiveExternalBrowserCallback(ctx context.Context, listener net.Listener, accountURL *url.URL, application string) (string, error) {
 	tokens := make(chan string, 1)
 	server := &http.Server{
 		ReadTimeout:  10 * time.Second,
@@ -386,27 +482,73 @@ func receiveExternalBrowserCallback(ctx context.Context, listener net.Listener, 
 				logger.Debugf("unable to enable external browser callback response: %v", err)
 				return
 			}
-			respond := func(statusCode int, body string) {
-				if err := writeExternalBrowserResponse(w, statusCode, body); err != nil {
+			respond := func(statusCode int, headers http.Header, body string) {
+				if err := writeExternalBrowserResponse(w, statusCode, headers, body); err != nil {
 					logger.Debugf("unable to write external browser callback response: %v", err)
 				}
 			}
-			if request.Method != http.MethodGet {
-				respond(http.StatusMethodNotAllowed, "")
+			if request.Method == http.MethodOptions {
+				headers := make(http.Header)
+				statusCode := http.StatusForbidden
+				if validExternalBrowserPreflight(request, accountURL) {
+					origin := request.Header.Get("Origin")
+					headers.Set("Access-Control-Allow-Origin", origin)
+					headers.Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+					headers.Set("Access-Control-Allow-Headers", httpHeaderContentType)
+					statusCode = http.StatusOK
+				}
+				respond(statusCode, headers, "")
 				return
 			}
-			if request.URL.Path != "/" || !strings.HasPrefix(request.URL.RawQuery, "token=") {
-				respond(http.StatusBadRequest, "")
+
+			origins := request.Header.Values("Origin")
+			originPresent := len(origins) != 0
+			origin := ""
+			if len(origins) == 1 {
+				origin = origins[0]
+			}
+			originMatchesAccount := len(origins) == 1 &&
+				!strings.EqualFold(strings.TrimSpace(origin), "null") &&
+				externalBrowserOriginMatchesAccount(origin, accountURL)
+			rejectOrigin := false
+			if request.Method == http.MethodPost {
+				rejectOrigin = !originMatchesAccount
+			} else {
+				rejectOrigin = originPresent && !strings.EqualFold(strings.TrimSpace(origin), "null") && !originMatchesAccount
+			}
+			if rejectOrigin {
+				respond(http.StatusForbidden, nil, "")
 				return
 			}
-			encodedSamlResponse, err := getTokenFromResponse(
-				request.Method + " " + request.RequestURI + " HTTP/1.1\r\n",
-			)
+
+			var encodedSamlResponse string
+			var err error
+			switch request.Method {
+			case http.MethodPost:
+				encodedSamlResponse, err = getTokenFromPostRequest(request)
+			case http.MethodGet:
+				if request.URL.Path != "/" || !strings.HasPrefix(request.URL.RawQuery, "token=") {
+					respond(http.StatusBadRequest, nil, "")
+					return
+				}
+				encodedSamlResponse, err = getTokenFromResponse(
+					request.Method + " " + request.RequestURI + " HTTP/1.1\r\n",
+				)
+			default:
+				respond(http.StatusMethodNotAllowed, nil, "")
+				return
+			}
 			if err != nil || encodedSamlResponse == "" {
-				respond(http.StatusBadRequest, "")
+				respond(http.StatusBadRequest, nil, "")
 				return
 			}
-			respond(http.StatusOK, fmt.Sprintf(samlSuccessHTML, application))
+			body := fmt.Sprintf(samlSuccessHTML, application)
+			headers := make(http.Header)
+			if origin != "" && !strings.EqualFold(strings.TrimSpace(origin), "null") {
+				headers.Set("Access-Control-Allow-Origin", origin)
+				headers.Set("Vary", "Origin")
+			}
+			respond(http.StatusOK, headers, body)
 			select {
 			case tokens <- encodedSamlResponse:
 			default:

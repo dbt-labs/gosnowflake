@@ -4,6 +4,7 @@
 
 Security fixes:
 
+- Hardened the external-browser callback listener: callbacks whose `Origin` header does not match the connected Snowflake account endpoint are rejected, CORS headers are only sent for matching Origins, matching-Origin POST callbacks are accepted, and the listener keeps waiting after rejected or incomplete requests (CVE-2026-114456; snowflakedb/gosnowflake@386bbc9).
 - Restricted workload identity authentication to recognized Snowflake hosts and hardened Azure identity requests (CVE-2026-86600; snowflakedb/gosnowflake#1844).
 
 Bug fixes:
