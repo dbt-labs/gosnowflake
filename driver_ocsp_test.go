@@ -39,7 +39,7 @@ func deleteOCSPCacheAll() {
 	syncUpdateOcspResponseCache(func() {
 		ocspResponseCache = make(map[certIDKey]*certCacheValue)
 	})
-	ocspCacheServerDownloads.reset()
+	resetOCSPCacheServerLastSuccess()
 }
 
 func cleanup() {

@@ -12,9 +12,9 @@ Bug fixes:
 
 - Fixed a panic when a corrupt OCSP cache key is encountered in the remote cache server or local cache file (snowflakedb/gosnowflake#1819).
 
-- Fixed a performance regression from the CVE-2026-85525 backport where every OCSP cache server download or cache file load re-parsed every cached response while holding the global OCSP cache lock, stalling concurrent TLS handshakes (e.g. parallel result-chunk downloads from GCS failing with `EOF` / `broken pipe`). Unverified ingest parses are now memoized separately from verified handshake verdicts (dbt-labs/dbt#17571).
+- Fixed slow OCSP cache ingest that stalled concurrent TLS handshakes, a regression from the CVE-2026-85525 backport (dbt-labs/dbt#17571).
 
-- Concurrent OCSP cache server downloads are now coalesced into one in-flight request, and the cache server is not downloaded again within 5 minutes of a successful download. Previously every TLS handshake to a host whose certificate chain has no OCSP responder URL (e.g. GCS stages) re-downloaded the full cache (dbt-labs/dbt#17571).
+- OCSP cache server downloads are now shared between concurrent handshakes and not repeated within 5 minutes of a success (dbt-labs/dbt#17571).
 
 Bug fixes:
 

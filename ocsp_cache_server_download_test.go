@@ -10,9 +10,7 @@ import (
 	"time"
 )
 
-// newCountingOCSPCacheServer serves the given entries in the OCSP cache server
-// JSON format, counts requests, and holds each response until release is
-// closed so that concurrent callers overlap.
+// Responses are held until release is closed so concurrent callers overlap.
 func newCountingOCSPCacheServer(t *testing.T, entries map[string]*certCacheValue, status int) (srv *httptest.Server, hits *atomic.Int64, release chan struct{}) {
 	t.Helper()
 	body := make(map[string][]any, len(entries))
@@ -48,11 +46,6 @@ func withOCSPCacheServerMinDownloadInterval(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { ocspCacheServerMinDownloadInterval = orig })
 }
 
-// When a chain certificate has no OCSP responder URL (e.g. GCS stage certs)
-// it can never enter the cache, so every handshake used to download the whole
-// cache server snapshot (dbt-labs/dbt#17571). Concurrent handshakes must share
-// one in-flight download, and a recent successful download must not be
-// repeated within the minimum interval.
 func TestOCSPCacheServerConcurrentDownloadsAreCoalesced(t *testing.T) {
 	ocspCacheServerEnabled = true
 	resetOCSPCachesForTest(t)
@@ -71,7 +64,6 @@ func TestOCSPCacheServerConcurrentDownloadsAreCoalesced(t *testing.T) {
 			ov.downloadOCSPCacheServer()
 		}()
 	}
-	// Give the callers time to pile up behind the first request.
 	time.Sleep(200 * time.Millisecond)
 	close(release)
 	wg.Wait()
@@ -82,14 +74,11 @@ func TestOCSPCacheServerConcurrentDownloadsAreCoalesced(t *testing.T) {
 	ov.downloadOCSPCacheServer()
 	assertEqualE(t, hits.Load(), int64(1), "no re-download within the minimum interval")
 
-	// A different cache server URL (e.g. another PrivateLink account) is tracked separately.
 	srv2, hits2, release2 := newCountingOCSPCacheServer(t, entries, http.StatusOK)
 	close(release2)
 	newOcspValidatorForCacheServer(srv2).downloadOCSPCacheServer()
 	assertEqualE(t, hits2.Load(), int64(1))
 
-	// Clearing the caches (cache clearer) allows an immediate re-download so
-	// the emptied cache is repopulated as before.
 	clearOCSPCaches()
 	ov.downloadOCSPCacheServer()
 	assertEqualE(t, hits.Load(), int64(2), "clearing the caches resets the download interval")
@@ -109,7 +98,6 @@ func TestOCSPCacheServerDownloadAfterIntervalElapses(t *testing.T) {
 	assertEqualE(t, hits.Load(), int64(2), "with a zero interval every call downloads")
 }
 
-// A failed download does not start the interval: the next handshake retries.
 func TestOCSPCacheServerFailedDownloadIsRetried(t *testing.T) {
 	ocspCacheServerEnabled = true
 	resetOCSPCachesForTest(t)

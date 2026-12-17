@@ -13,9 +13,6 @@ import (
 	"golang.org/x/crypto/ocsp"
 )
 
-// countOCSPParses swaps the OCSP parse seams for counting wrappers for the
-// duration of the test and returns the unverified (nil-issuer) and verified
-// (subject+issuer) parse counters.
 func countOCSPParses(t *testing.T) (unverified, verified *atomic.Int64) {
 	t.Helper()
 	unverified, verified = &atomic.Int64{}, &atomic.Int64{}
@@ -53,8 +50,6 @@ func ocspCertIDKeyFor(t *testing.T, subject, issuer *x509.Certificate) *certIDKe
 	return key
 }
 
-// buildOCSPCacheEntries creates n distinct, validly signed Good responses from
-// the CA, keyed the way the OCSP cache server / cache file keys them.
 func buildOCSPCacheEntries(t *testing.T, caCert *x509.Certificate, caKey *rsa.PrivateKey, n int) map[string]*certCacheValue {
 	t.Helper()
 	entries := make(map[string]*certCacheValue, n)
@@ -76,9 +71,6 @@ func ocspResponseCacheLen() int {
 	return len(ocspResponseCache)
 }
 
-// Re-ingesting an unchanged cache (cache server download or cache file) must
-// not re-parse every response: since #17571 each re-parse happens while the
-// global ocspResponseCacheLock write lock is held and stalls TLS handshakes.
 func TestOCSPCacheIngestDoesNotReparseUnchangedEntries(t *testing.T) {
 	ocspCacheServerEnabled = true
 	resetOCSPCachesForTest(t)
@@ -97,21 +89,17 @@ func TestOCSPCacheIngestDoesNotReparseUnchangedEntries(t *testing.T) {
 	assertEqualE(t, unverified.Load(), int64(n), "re-ingesting unchanged entries must not re-parse them")
 	assertEqualE(t, verified.Load(), int64(0), "ingest never performs verified parses")
 
-	// Clearing the caches also clears the ingest memo.
 	clearOCSPCaches()
 	ingestOCSPCacheEntries(entries)
 	assertEqualE(t, unverified.Load(), int64(2*n), "after clearing, entries are parsed again")
 }
 
-// The ingest memo re-evaluates the validity window on each lookup instead of
-// replaying a stale verdict.
 func TestOCSPCacheIngestMemoRechecksValidity(t *testing.T) {
 	ocspCacheServerEnabled = true
 	resetOCSPCachesForTest(t)
 	caKey, caCert := createCa(t, nil, nil, "Validity Test CA", 0)
 	_, leaf := createLeafCert(t, caCert, caKey, 0)
 	tmpl := ocspGoodTemplate(leaf.SerialNumber)
-	// Already outside the validity window (including tolerances).
 	tmpl.ThisUpdate = time.Now().Add(-72 * time.Hour)
 	tmpl.NextUpdate = time.Now().Add(-48 * time.Hour)
 	resp, err := ocsp.CreateResponse(caCert, caCert, tmpl, caKey)
@@ -127,12 +115,7 @@ func TestOCSPCacheIngestMemoRechecksValidity(t *testing.T) {
 	assertEqualE(t, unverified.Load(), int64(1))
 }
 
-// Security guard for e149d61 (CVE-2026-85525): a verdict produced by an
-// unverified (nil-issuer) parse during ingest must never be served on the
-// verified handshake path. Here an attacker-controlled cache entry carries a
-// Good response for the victim certificate signed by an unrelated CA. Ingest
-// accepts it (it cannot verify without the issuer), but the handshake lookup
-// must verify it from scratch and reject it.
+// Ingest accepts a forged Good it can't verify; the handshake path must still reject it.
 func TestOCSPUnverifiedIngestVerdictNotUsedOnHandshakePath(t *testing.T) {
 	ocspCacheServerEnabled = true
 	resetOCSPCachesForTest(t)
@@ -159,7 +142,6 @@ func TestOCSPUnverifiedIngestVerdictNotUsedOnHandshakePath(t *testing.T) {
 	assertEqualE(t, verified.Load(), int64(1), "handshake path must do its own verified parse")
 	assertEqualE(t, ocspResponseCacheLen(), 0, "rejected entry is evicted")
 
-	// The verified memo must not have picked up anything from ingest either.
 	ocspParsedRespCacheLock.Lock()
 	defer ocspParsedRespCacheLock.Unlock()
 	assertEqualE(t, len(ocspParsedRespCache), 0)
