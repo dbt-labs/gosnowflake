@@ -71,6 +71,18 @@ const (
 
 	// defaultOCSPResponseCacheClearingInterval is the default value for clearing OCSP response cache
 	defaultOCSPResponseCacheClearingInterval = 15 * time.Minute
+
+	// defaultOCSPCacheServerMinDownloadInterval is the minimum time between two
+	// successful downloads from the same OCSP cache server. A certificate that
+	// is still a cache miss right after a download (most commonly because it
+	// has no OCSP responder URL, e.g. *.storage.googleapis.com) will still be a
+	// miss if the same snapshot is fetched again, so re-downloading on every
+	// handshake only burns CPU and holds the cache lock (dbt-labs/dbt#17571).
+	// Misses are still checked against the OCSP responders directly, so this
+	// only bounds how stale the bulk snapshot can be. 5 minutes is far below
+	// cacheExpire (24h) and below defaultOCSPResponseCacheClearingInterval;
+	// clearing the caches resets it.
+	defaultOCSPCacheServerMinDownloadInterval = 5 * time.Minute
 )
 
 var (
@@ -194,6 +206,72 @@ var (
 	ocspResponseCacheLock         = &sync.RWMutex{}
 	ocspParsedRespCacheLock       = &sync.Mutex{}
 )
+
+// ocspCacheServerMinDownloadInterval is a variable so tests can override it.
+var ocspCacheServerMinDownloadInterval = defaultOCSPCacheServerMinDownloadInterval
+
+// ocspCacheServerDownloads coalesces OCSP cache server downloads per cache
+// server URL: concurrent callers share one in-flight download, and a download
+// is skipped if the last successful one was less than
+// ocspCacheServerMinDownloadInterval ago.
+var ocspCacheServerDownloads = &ocspCacheServerDownloadTracker{}
+
+type ocspCacheServerDownload struct {
+	done chan struct{}
+}
+
+type ocspCacheServerDownloadTracker struct {
+	mu          sync.Mutex
+	inFlight    map[string]*ocspCacheServerDownload
+	lastSuccess map[string]time.Time
+}
+
+// do runs download for url unless a download for url is already in flight
+// (then it waits for that one) or succeeded within the minimum interval.
+func (t *ocspCacheServerDownloadTracker) do(url string, download func() bool) {
+	t.mu.Lock()
+	if last, ok := t.lastSuccess[url]; ok && time.Since(last) < ocspCacheServerMinDownloadInterval {
+		t.mu.Unlock()
+		logger.Debugf("OCSP cache was downloaded from %v at %v, skipping download", url, last)
+		return
+	}
+	if d, ok := t.inFlight[url]; ok {
+		t.mu.Unlock()
+		logger.Debugf("waiting for in-flight OCSP cache download from %v", url)
+		<-d.done
+		return
+	}
+	if t.inFlight == nil {
+		t.inFlight = make(map[string]*ocspCacheServerDownload)
+	}
+	d := &ocspCacheServerDownload{done: make(chan struct{})}
+	t.inFlight[url] = d
+	t.mu.Unlock()
+
+	succeeded := false
+	defer func() {
+		t.mu.Lock()
+		delete(t.inFlight, url)
+		if succeeded {
+			if t.lastSuccess == nil {
+				t.lastSuccess = make(map[string]time.Time)
+			}
+			t.lastSuccess[url] = time.Now()
+		}
+		t.mu.Unlock()
+		close(d.done)
+	}()
+	succeeded = download()
+}
+
+// reset forgets previous successful downloads so the next caller downloads
+// again. Called whenever the in-memory OCSP cache is emptied. In-flight
+// downloads are unaffected.
+func (t *ocspCacheServerDownloadTracker) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lastSuccess = nil
+}
 
 // Seams over the OCSP response parsers so tests can observe parse counts.
 var (
@@ -875,15 +953,21 @@ func (ov *ocspValidator) validateWithCache(subject, issuer *x509.Certificate) (*
 }
 
 func (ov *ocspValidator) downloadOCSPCacheServer() {
-	// TODO
 	if !ocspCacheServerEnabled {
 		logger.Debugf("OCSP Cache Server is disabled by user. Skipping download.")
 		return
 	}
+	ocspCacheServerDownloads.do(ov.cacheServerURL, ov.downloadOCSPCacheServerNow)
+}
+
+// downloadOCSPCacheServerNow downloads the OCSP cache server snapshot and
+// merges it into the in-memory cache. It reports whether the download
+// succeeded.
+func (ov *ocspValidator) downloadOCSPCacheServerNow() bool {
 	ocspCacheServerURL := ov.cacheServerURL
 	u, err := url.Parse(ocspCacheServerURL)
 	if err != nil {
-		return
+		return false
 	}
 
 	logger.Infof("downloading OCSP Cache from server %v", ocspCacheServerURL)
@@ -894,10 +978,11 @@ func (ov *ocspValidator) downloadOCSPCacheServer() {
 	}
 	ret, ocspStatus := checkOCSPCacheServer(context.Background(), ocspClient, http.NewRequest, u, timeout)
 	if ocspStatus.code != ocspSuccess {
-		return
+		return false
 	}
 
 	ingestOCSPCacheEntries(*ret)
+	return true
 }
 
 // ingestOCSPCacheEntries merges entries downloaded from the OCSP cache server
@@ -971,6 +1056,7 @@ func initOCSPCache() {
 		defer ocspResponseCacheLock.Unlock()
 		ocspResponseCache = make(map[certIDKey]*certCacheValue)
 	}()
+	ocspCacheServerDownloads.reset()
 	func() {
 		ocspParsedRespCacheLock.Lock()
 		defer ocspParsedRespCacheLock.Unlock()
@@ -1289,6 +1375,7 @@ func clearOCSPCaches() {
 		defer ocspResponseCacheLock.Unlock()
 		ocspResponseCache = make(map[certIDKey]*certCacheValue)
 	}()
+	ocspCacheServerDownloads.reset()
 
 	func() {
 		ocspParsedRespCacheLock.Lock()

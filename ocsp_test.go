@@ -32,6 +32,7 @@ func resetOCSPCaches() {
 	ocspParsedRespCache = make(map[parsedOcspRespKey]*ocspStatus)
 	ocspUnverifiedParsedRespCache = make(map[string]*unverifiedParsedOCSPResp)
 	ocspParsedRespCacheLock.Unlock()
+	ocspCacheServerDownloads.reset()
 }
 
 // resetOCSPCachesForTest resets the in-memory OCSP caches and registers
@@ -845,6 +846,7 @@ func TestUnitDownloadOCSPCacheServerCorruptKey(t *testing.T) {
 	syncUpdateOcspResponseCache(func() {
 		ocspResponseCache = make(map[certIDKey]*certCacheValue)
 	})
+	ocspCacheServerDownloads.reset()
 
 	// Must not panic.
 	ov.downloadOCSPCacheServer()
