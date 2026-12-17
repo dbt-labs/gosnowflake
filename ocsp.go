@@ -161,11 +161,44 @@ type parsedOcspRespKey struct {
 	certIDBase64   string
 }
 
+// unverifiedParsedOCSPResp memoizes the outcome of parsing a cached OCSP
+// response WITHOUT a subject/issuer (cache file load, cache server download).
+// Exactly one of parseFailure and resp is set. resp keeps only the fields
+// validateOCSP needs, so the validity window is re-evaluated on every lookup
+// rather than replaying a stale verdict.
+type unverifiedParsedOCSPResp struct {
+	parseFailure *ocspStatus
+	resp         *ocsp.Response
+}
+
+func (u *unverifiedParsedOCSPResp) status() *ocspStatus {
+	if u.parseFailure != nil {
+		return u.parseFailure
+	}
+	return validateOCSP(u.resp)
+}
+
 var (
-	ocspResponseCache       map[certIDKey]*certCacheValue
-	ocspParsedRespCache     map[parsedOcspRespKey]*ocspStatus
-	ocspResponseCacheLock   = &sync.RWMutex{}
-	ocspParsedRespCacheLock = &sync.Mutex{}
+	ocspResponseCache map[certIDKey]*certCacheValue
+	// ocspParsedRespCache memoizes verdicts from VERIFIED parses only
+	// (signature checked against the issuer and bound to the subject). It is
+	// the only memo consulted on the handshake path.
+	ocspParsedRespCache map[parsedOcspRespKey]*ocspStatus
+	// ocspUnverifiedParsedRespCache memoizes UNVERIFIED (nil issuer) parses,
+	// keyed by the base64 response. It is consulted only by the nil-issuer
+	// ingest/filter path, never on the handshake path, so an unverified
+	// verdict cannot leak into certificate validation. Without it every cache
+	// server download re-parses every entry while ocspResponseCacheLock is
+	// write-held, stalling concurrent TLS handshakes (dbt-labs/dbt#17571).
+	ocspUnverifiedParsedRespCache map[string]*unverifiedParsedOCSPResp
+	ocspResponseCacheLock         = &sync.RWMutex{}
+	ocspParsedRespCacheLock       = &sync.Mutex{}
+)
+
+// Seams over the OCSP response parsers so tests can observe parse counts.
+var (
+	ocspParseResponse        = ocsp.ParseResponse
+	ocspParseResponseForCert = ocsp.ParseResponseForCert
 )
 
 type ocspValidator struct {
@@ -864,8 +897,17 @@ func (ov *ocspValidator) downloadOCSPCacheServer() {
 		return
 	}
 
+	ingestOCSPCacheEntries(*ret)
+}
+
+// ingestOCSPCacheEntries merges entries downloaded from the OCSP cache server
+// into the in-memory OCSP response cache, skipping corrupt keys and entries
+// that are expired or cannot be parsed. Entries are not verified here (no
+// subject/issuer is available); the handshake path verifies them on use.
+func ingestOCSPCacheEntries(entries map[string]*certCacheValue) {
 	ocspResponseCacheLock.Lock()
-	for k, cacheValue := range *ret {
+	defer ocspResponseCacheLock.Unlock()
+	for k, cacheValue := range entries {
 		cacheKey, err := decodeCertIDKey(k)
 		if err != nil {
 			// Skip corrupt/undecodable certID keys rather than panicking
@@ -880,7 +922,6 @@ func (ov *ocspValidator) downloadOCSPCacheServer() {
 		ocspResponseCache[*cacheKey] = cacheValue
 	}
 	cacheUpdated = true
-	ocspResponseCacheLock.Unlock()
 }
 
 func (ov *ocspValidator) getAllRevocationStatus(ctx context.Context, verifiedChains []*x509.Certificate) []*ocspStatus {
@@ -934,6 +975,7 @@ func initOCSPCache() {
 		ocspParsedRespCacheLock.Lock()
 		defer ocspParsedRespCacheLock.Unlock()
 		ocspParsedRespCache = make(map[parsedOcspRespKey]*ocspStatus)
+		ocspUnverifiedParsedRespCache = make(map[string]*unverifiedParsedOCSPResp)
 	}()
 
 	logger.Infof("reading OCSP Response cache file. %v\n", cacheFileName)
@@ -1041,10 +1083,14 @@ func extractOCSPCacheResponseValue(certIDKey *certIDKey, certCacheValue *certCac
 	// {responseBytes, certID}, with no issuer component, so a memoised verdict
 	// must always come from a fully verified parse. We therefore only consult
 	// and populate the memo for verified (subject+issuer) parses; the
-	// nil-issuer load path never uses it. subject.SerialNumber is required
+	// nil-issuer load path uses the separate ocspUnverifiedParsedRespCache,
+	// which the handshake path never reads. subject.SerialNumber is required
 	// because ParseResponseForCert dereferences it to bind the response to the
 	// certificate (SNOW-3649697).
 	verified := subject != nil && subject.SerialNumber != nil && issuer != nil
+	if subject == nil && issuer == nil {
+		return extractUnverifiedOCSPCacheResponseValue(certIDKey, certCacheValue, subjectName)
+	}
 
 	var cacheKey parsedOcspRespKey
 	if certIDKey != nil {
@@ -1074,9 +1120,9 @@ func extractOCSPCacheResponseValue(certIDKey *certIDKey, certCacheValue *certCac
 	// different certificate by the same CA.
 	var ocspResponse *ocsp.Response
 	if verified {
-		ocspResponse, err = ocsp.ParseResponseForCert(b, subject, issuer)
+		ocspResponse, err = ocspParseResponseForCert(b, subject, issuer)
 	} else {
-		ocspResponse, err = ocsp.ParseResponse(b, issuer)
+		ocspResponse, err = ocspParseResponse(b, issuer)
 	}
 	if err != nil {
 		logger.Warnf("the second cache element is not a valid OCSP Response. Ignored. subject: %v\n", subjectName)
@@ -1090,6 +1136,45 @@ func extractOCSPCacheResponseValue(certIDKey *certIDKey, certCacheValue *certCac
 		ocspParsedRespCache[cacheKey] = status
 	}
 	return status
+}
+
+// extractUnverifiedOCSPCacheResponseValue parses a cached response with no
+// subject and no issuer, purely to filter out unparseable or out-of-validity
+// entries when loading the cache file or a cache server download. The parse
+// outcome is memoized in ocspUnverifiedParsedRespCache (never
+// ocspParsedRespCache), so re-ingesting an unchanged cache is cheap. Must be
+// called with ocspParsedRespCacheLock held.
+func extractUnverifiedOCSPCacheResponseValue(certIDKey *certIDKey, certCacheValue *certCacheValue, subjectName string) *ocspStatus {
+	if memo, ok := ocspUnverifiedParsedRespCache[certCacheValue.ocspRespBase64]; ok {
+		return memo.status()
+	}
+	logger.Debugf("unverified OCSP parse not found in cache; certIdKey: %v", certIDKey)
+	memo := &unverifiedParsedOCSPResp{}
+	if b, err := base64.StdEncoding.DecodeString(certCacheValue.ocspRespBase64); err != nil {
+		memo.parseFailure = &ocspStatus{
+			code: ocspFailedDecodeResponse,
+			err:  fmt.Errorf("failed to decode OCSP Response value in a cache. subject: %v, err: %v", subjectName, err),
+		}
+	} else if resp, err := ocspParseResponse(b, nil); err != nil {
+		logger.Warnf("the second cache element is not a valid OCSP Response. Ignored. subject: %v\n", subjectName)
+		memo.parseFailure = &ocspStatus{
+			code: ocspFailedParseResponse,
+			err:  fmt.Errorf("failed to parse OCSP Respose. subject: %v, err: %v", subjectName, err),
+		}
+	} else {
+		memo.resp = &ocsp.Response{
+			Status:           resp.Status,
+			ProducedAt:       resp.ProducedAt,
+			ThisUpdate:       resp.ThisUpdate,
+			NextUpdate:       resp.NextUpdate,
+			RevokedAt:        resp.RevokedAt,
+			RevocationReason: resp.RevocationReason,
+		}
+	}
+	if ocspUnverifiedParsedRespCache != nil {
+		ocspUnverifiedParsedRespCache[certCacheValue.ocspRespBase64] = memo
+	}
+	return memo.status()
 }
 
 // writeOCSPCacheFile writes a OCSP Response cache file. This is called if all revocation status is success.
@@ -1209,6 +1294,7 @@ func clearOCSPCaches() {
 		ocspParsedRespCacheLock.Lock()
 		defer ocspParsedRespCacheLock.Unlock()
 		ocspParsedRespCache = make(map[parsedOcspRespKey]*ocspStatus)
+		ocspUnverifiedParsedRespCache = make(map[string]*unverifiedParsedOCSPResp)
 	}()
 }
 

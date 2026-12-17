@@ -30,6 +30,7 @@ func resetOCSPCaches() {
 	ocspResponseCacheLock.Unlock()
 	ocspParsedRespCacheLock.Lock()
 	ocspParsedRespCache = make(map[parsedOcspRespKey]*ocspStatus)
+	ocspUnverifiedParsedRespCache = make(map[string]*unverifiedParsedOCSPResp)
 	ocspParsedRespCacheLock.Unlock()
 }
 
