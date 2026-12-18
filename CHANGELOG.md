@@ -12,6 +12,10 @@ Bug fixes:
 
 - Fixed a panic when a corrupt OCSP cache key is encountered in the remote cache server or local cache file (snowflakedb/gosnowflake#1819).
 
+- Fixed slow OCSP cache ingest that stalled concurrent TLS handshakes, a regression from the CVE-2026-85525 backport (dbt-labs/dbt#17571).
+
+- OCSP cache server downloads are now shared between concurrent handshakes and not repeated within 5 minutes of a success (dbt-labs/dbt#17571).
+
 Bug fixes:
 
 - Handle HTTP307 & 308 in drivers to achieve better resiliency to backend errors (snowflakedb/gosnowflake#1616).
