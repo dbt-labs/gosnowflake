@@ -243,11 +243,11 @@ func postRestfulQueryHelper(
 	if err != nil {
 		return nil, err
 	}
-	defer func(resp *http.Response) {
+	defer func(resp *http.Response, url string) {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			logger.WithContext(ctx).Warnf("failed to close response body for %v. err: %v", fullURL, closeErr)
+			logger.WithContext(ctx).Warnf("failed to close response body for %v. err: %v", url, closeErr)
 		}
-	}(resp)
+	}(resp, fullURL.String())
 
 	if resp.StatusCode == http.StatusOK {
 		respd := &execResponse{}
