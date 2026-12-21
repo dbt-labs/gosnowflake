@@ -1,0 +1,50 @@
+{
+  "required_files": [
+    ".github/workflows/dbt-ci.yml",
+    "ci/dbt/test.py",
+    "ci/dbt/config.json",
+    "lease.go",
+    "lease_test.go",
+    "ocsp_ingest_test.go",
+    "ocsp_cache_server_download_test.go",
+    "query_result_stats_test.go"
+  ],
+  "required_symbols": [
+    {
+      "pattern": "AuthClientTimeout",
+      "description": "Per-HTTP-attempt authentication timeout on Config"
+    },
+    {
+      "pattern": "func parseAccount\\(",
+      "description": "Account region stripping helper"
+    },
+    {
+      "pattern": "type QueryResultFormatProvider interface",
+      "description": "QueryResultFormatProvider interface on Arrow stream loader"
+    },
+    {
+      "pattern": "func \\([^)]+\\) QueryID\\(\\) string",
+      "description": "QueryID() accessor on Arrow stream chunk downloader"
+    },
+    {
+      "pattern": "func \\([^)]+\\) QueryResultFormat\\(\\) string",
+      "description": "QueryResultFormat() accessor on Arrow stream chunk downloader"
+    },
+    {
+      "pattern": "fileBasedSecureStorageManager",
+      "description": "dbt file-based credential cache"
+    }
+  ],
+  "required_tests": [
+    "TestLeaseAcquireRenewAndExpire",
+    "TestLeaseAcquireAndRelease",
+    "TestConcurrentLeaseAcquire",
+    "TestSnowflakeFileBasedSecureStorageManager",
+    "TestUnitGetIdpURLProofKeyStripsRegionFromAccount",
+    "TestExternalBrowserCallbackIgnoresIdleConnection",
+    "TestSecretsDetector",
+    "TestOCSPCacheIngestDoesNotReparseUnchangedEntries",
+    "TestOCSPCacheServerConcurrentDownloadsAreCoalesced",
+    "TestQueryArrowStreamExposesStats"
+  ]
+}

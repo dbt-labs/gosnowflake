@@ -1,0 +1,114 @@
+{
+  "core_always_run": [
+    {
+      "title": "External-browser SSO + token cache reuse",
+      "instructions": "Run `dbt debug` (or `cargo adbc --profile <name>`) twice with `authenticator=externalbrowser` and `DISABLE_CDN_DRIVER_CACHE=true`. Verify the 1st run opens the browser and succeeds, and the 2nd run reuses the cached ID token without opening a browser tab."
+    },
+    {
+      "title": "Multi-process token sharing (no tab storm)",
+      "instructions": "Launch 2 concurrent `dbt` or `cargo adbc` processes using SSO/MFA against the same cache file. Verify no repeated browser prompts, no tab storm, and no corrupted cache file."
+    },
+    {
+      "title": "Local driver live query smoke",
+      "instructions": "Run `dbt debug` + a real `dbt run` (or `cargo adbc --profile <name>`) with `DISABLE_CDN_DRIVER_CACHE=true`. Confirm the `WARNING: Snowflake ADBC driver is being loaded from ...` log appears and queries succeed."
+    },
+    {
+      "title": "Long-query cancellation",
+      "instructions": "Execute `SELECT SYSTEM$WAIT(30)` through `dbt` or `cargo adbc` and press `Ctrl+C`. Verify the query cancels promptly without hanging."
+    }
+  ],
+  "diff_triggered_checks": [
+    {
+      "area": "Credential Cache, Permissions & Lease",
+      "file_globs": [
+        "secure_storage_manager*.go",
+        "lease*.go",
+        "os_specific_*.go",
+        "token_spec.go",
+        "permissions*.go"
+      ],
+      "checks": [
+        "Set wrong permissions (`chmod 0777`) on the credential cache dir on macOS/Linux and verify the driver heals permissions automatically.",
+        "Override cache path with `SNOWFLAKE_CREDENTIAL_CACHE_DIR` and verify token read/write uses the custom directory.",
+        "On Windows (especially before release): verify DPAPI encrypted credential cache round-trip."
+      ]
+    },
+    {
+      "area": "External Browser, MFA, OAuth & Auth Config",
+      "file_globs": [
+        "authexternalbrowser*.go",
+        "auth*.go",
+        "dsn*.go"
+      ],
+      "checks": [
+        "Test headless / dev-container login (no browser available): verify manual return-URL paste completes authentication without hanging.",
+        "Test MFA login with a real device and confirm MFA token caching avoids repeated prompts.",
+        "Test account name with region (`account.region`) in SSO/Okta login.",
+        "Verify `AuthClientTimeout` fails promptly against a stalled endpoint."
+      ]
+    },
+    {
+      "area": "Logging & Secret Masking",
+      "file_globs": [
+        "*secret_detector*.go",
+        "log*.go",
+        "internal/logger/*"
+      ],
+      "checks": [
+        "Run a connection + query at debug log level and grep output to confirm passwords, PATs, OAuth tokens, and private keys are masked."
+      ]
+    },
+    {
+      "area": "Minicore, CGO & Shared Library Packaging",
+      "file_globs": [
+        "*minicore*",
+        "go.mod",
+        "go.sum"
+      ],
+      "checks": [
+        "Verify `libadbc_driver_snowflake` loads and executes queries without minicore dlopen crashes on macOS, Linux, and Windows.",
+        "Check `otool -L` / `ldd` and `CGO_ENABLED=0` build behavior (`verify_adbc.sh --check-cgo0`)."
+      ]
+    },
+    {
+      "area": "File Transfer (PUT/GET) & Cloud Storage",
+      "file_globs": [
+        "*storage_client*.go",
+        "put_get*.go",
+        "file_transfer*.go",
+        "s3_*.go",
+        "gcs_*.go",
+        "azure_*.go"
+      ],
+      "checks": [
+        "Run a real stage PUT/GET file transfer (and test GET when program path / `os.Executable()` is unavailable if touched)."
+      ]
+    },
+    {
+      "area": "Arrow Streaming & Chunk Downloader",
+      "file_globs": [
+        "chunk_downloader*.go",
+        "arrow*.go",
+        "connection*.go",
+        "rows*.go",
+        "query*.go"
+      ],
+      "checks": [
+        "Fetch a large result set (100k+ rows) via `dbt` / `cargo adbc` and spot-check latency and memory usage."
+      ]
+    },
+    {
+      "area": "OCSP, CRL & TLS Transport",
+      "file_globs": [
+        "ocsp*.go",
+        "crl*.go",
+        "tls_config*.go",
+        "transport*.go",
+        "restful*.go"
+      ],
+      "checks": [
+        "Test live connection with OCSP/CRL validation active and verify a corrupt OCSP cache file does not panic."
+      ]
+    }
+  ]
+}
