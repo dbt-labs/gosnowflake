@@ -2,6 +2,10 @@
 
 ## Upcoming Release
 
+Versioning:
+
+- The module path is now `github.com/snowflakedb/gosnowflake/v2` and the version is 2.2.0, the upstream release with the same CVE fixes as this fork (CVE-2026-86597, CVE-2026-85525 and CVE-2026-86600). The API is still that of 1.17: only the import path changes.
+
 Security fixes:
 
 - Restricted workload identity authentication to recognized Snowflake hosts and hardened Azure identity requests (CVE-2026-86600; snowflakedb/gosnowflake#1844).
