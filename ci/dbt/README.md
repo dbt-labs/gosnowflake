@@ -32,7 +32,7 @@ Plain JSON, one file per OS, keyed by package:
 
 ```json
 {
-  "github.com/snowflakedb/gosnowflake": {
+  "github.com/snowflakedb/gosnowflake/v2": {
     "package_failed": true,
     "panicked": ["TestUrlDecodeIfNeededE2E"],
     "failed": ["TestShowServerVersion", "..."]
