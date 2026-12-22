@@ -2,6 +2,10 @@
 
 ## Upcoming Release
 
+Versioning:
+
+- The module path is now `github.com/snowflakedb/gosnowflake/v2` and the version is 2.3.0, the upstream release with the same CVE fixes as this fork (CVE-2026-86597, CVE-2026-85525 and CVE-2026-86600 are fixed upstream in 2.2.0, CVE-2026-114456 in 2.3.0). The API is still that of 1.17: only the import path changes.
+
 Security fixes:
 
 - Hardened the external-browser callback listener: callbacks whose `Origin` header does not match the connected Snowflake account endpoint are rejected, CORS headers are only sent for matching Origins, matching-Origin POST callbacks are accepted, and the listener keeps waiting after rejected or incomplete requests (CVE-2026-114456; snowflakedb/gosnowflake@386bbc9).
